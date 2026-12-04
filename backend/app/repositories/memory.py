@@ -5,6 +5,7 @@ PostgreSQL/SQLAlchemy implementation without changing routers or services.
 """
 
 import json
+import re
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -101,11 +102,11 @@ class DocumentRepository:
                 id=evidence_id,
                 document_id=document_id,
                 document_name=document.name,
-                section="Imported content",
+                section=chunk.section,
                 page=chunk.page,
                 line_start=chunk.line_start,
                 line_end=chunk.line_end,
-                snippet=chunk.text[:4000],
+                snippet=chunk.text if (chunk.table_row or chunk.key_value or chunk.paragraph_number) else chunk.text[:4000],
                 retrieval_score=0.74,
                 relevance="Medium",
                 anchor_quality=chunk.anchor_quality,
@@ -113,6 +114,10 @@ class DocumentRepository:
                 ocr_confidence=chunk.ocr_confidence,
                 ocr_engine=ocr_engine if chunk.ocr_confidence is not None else None,
                 bbox=chunk.bbox,
+                file_type=document.file_type,
+                table_row=chunk.table_row,
+                key_value=chunk.key_value,
+                paragraph_number=chunk.paragraph_number,
             )
         self._persist()
         return len(chunks)
@@ -144,7 +149,7 @@ class DocumentRepository:
         return updated
 
     def search_evidence(self, query: str, limit: int) -> list[Evidence]:
-        terms = {term for term in query.lower().split() if len(term) > 2}
+        terms = {term for term in re.findall(r"[a-z0-9][a-z0-9_.-]*", query.lower()) if len(term) > 2}
         if not terms:
             return []
         ranked = sorted(self.evidence.values(), key=lambda item: self._score(item, terms), reverse=True)

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from app.core.config import Settings
-from app.domain.models import FidelityTier
+from app.domain.models import FidelityTier, TableRow, KeyValue
 from app.services.parsing import ParsedDocument, ParsedPage
 
 AnchorQuality = Literal["line", "paragraph", "cell", "bbox"]
@@ -30,6 +30,21 @@ class ChunkCandidate:
     anchor_quality: AnchorQuality
     fidelity_tier: FidelityTier
     bbox: tuple[float, float, float, float] | None = None
+    table_row: TableRow | None = None
+    key_value: KeyValue | None = None
+    paragraph_number: int | None = None
+    location: str | None = None
+
+    @property
+    def section(self) -> str:
+        if self.location:
+            return self.location[:256]
+        if self.table_row:
+            sheet = f"Sheet: {self.table_row.sheet_name} / " if self.table_row.sheet_name else ""
+            return f"{sheet}Row {self.table_row.row_number}"[:256]
+        if self.key_value:
+            return self.key_value.path[:256]
+        return "Imported content"
 
 
 def _paragraphs(text: str) -> list[tuple[int, int, str]]:
@@ -54,13 +69,36 @@ def _paragraphs(text: str) -> list[tuple[int, int, str]]:
     return [paragraph for paragraph in paragraphs if paragraph[2]]
 
 
+def _split_oversized_paragraphs(
+    paragraphs: list[tuple[int, int, str]], max_words: int, overlap_words: int
+) -> list[tuple[int, int, str]]:
+    """Bound long single-line PDF/OCR paragraphs while retaining local overlap."""
+    limit = max(1, max_words)
+    overlap = min(max(0, overlap_words), limit - 1)
+    step = max(1, limit - overlap)
+    split: list[tuple[int, int, str]] = []
+    for line_start, line_end, text in paragraphs:
+        words = text.split()
+        if len(words) <= limit:
+            split.append((line_start, line_end, text))
+            continue
+        for start in range(0, len(words), step):
+            window = words[start : start + limit]
+            split.append((line_start, line_end, " ".join(window)))
+            if start + limit >= len(words):
+                break
+    return split
+
+
 def _chunk_page(
     page: ParsedPage,
     fidelity_tier: FidelityTier,
     anchor_quality: AnchorQuality,
     settings: Settings,
 ) -> list[ChunkCandidate]:
-    paragraphs = _paragraphs(page.text)
+    paragraphs = _split_oversized_paragraphs(
+        _paragraphs(page.text), settings.chunk_max_words, settings.chunk_overlap_words
+    )
     if not paragraphs:
         return []
 
@@ -120,7 +158,29 @@ def chunk_document(
 ) -> list[ChunkCandidate]:
     candidates: list[ChunkCandidate] = []
     for page in parsed.pages:
-        candidates.extend(_chunk_page(page, parsed.fidelity_tier, anchor_quality, settings))
+        if page.docx_blocks:
+            line = 1
+            for block in page.docx_blocks:
+                end = line + len(block.text.splitlines()) - 1
+                windows = _split_oversized_paragraphs(
+                    [(line, end, block.text)], settings.chunk_max_words, settings.chunk_overlap_words
+                )
+                candidates.extend(ChunkCandidate(
+                    page.page_number, start, stop, text, None, "cell" if block.is_cell else "paragraph",
+                    parsed.fidelity_tier, paragraph_number=block.paragraph_number,
+                    location=(block.location if len(windows) == 1 else f"{block.location} / Part {index} of {len(windows)}"),
+                ) for index, (start, stop, text) in enumerate(windows, 1))
+                line = end + 2
+        elif page.table_rows:
+            candidates.extend(ChunkCandidate(page.page_number, row.row_number, row.row_number,
+                                             row.quote(), None, "cell", parsed.fidelity_tier,
+                                             table_row=row) for row in page.table_rows)
+        elif page.key_values:
+            candidates.extend(ChunkCandidate(page.page_number, index, index,
+                                             value.quote(), None, "line", parsed.fidelity_tier,
+                                             key_value=value) for index, value in enumerate(page.key_values, 1))
+        else:
+            candidates.extend(_chunk_page(page, parsed.fidelity_tier, anchor_quality, settings))
         if len(candidates) >= settings.max_chunks_per_document:
             break
     return candidates[: settings.max_chunks_per_document]

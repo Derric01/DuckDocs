@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
@@ -79,6 +80,10 @@ if _SQLALCHEMY_AVAILABLE:
         ocr_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
         ocr_engine: Mapped[str | None] = mapped_column(String(32), nullable=True)
         bbox: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+        file_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+        table_row: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+        key_value: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+        paragraph_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     class ProviderConfigRow(Base):
         __tablename__ = "provider_configs"
@@ -157,6 +162,9 @@ class SqlDocumentRepository:
             existing = session.scalars(select(EvidenceRow).where(EvidenceRow.document_id == document_id)).all()
             for row in existing:
                 session.delete(row)
+            # autoflush is disabled: clear deleted identities before reusing
+            # deterministic evidence IDs, or merge/update is later deleted.
+            session.flush()
             new_ids: set[str] = set()
             for index, chunk in enumerate(chunks, start=1):
                 evidence_id = f"ev_{document_id.removeprefix('doc_')}_{index:04d}"
@@ -165,11 +173,11 @@ class SqlDocumentRepository:
                     id=evidence_id,
                     document_id=document_id,
                     document_name=document.name,
-                    section="Imported content",
+                    section=chunk.section,
                     page=chunk.page,
                     line_start=chunk.line_start,
                     line_end=chunk.line_end,
-                    snippet=chunk.text[:4000],
+                    snippet=chunk.text if (chunk.table_row or chunk.key_value or chunk.paragraph_number) else chunk.text[:4000],
                     retrieval_score=0.74,
                     relevance="Medium",
                     anchor_quality=chunk.anchor_quality,
@@ -177,8 +185,12 @@ class SqlDocumentRepository:
                     ocr_confidence=chunk.ocr_confidence,
                     ocr_engine=ocr_engine if chunk.ocr_confidence is not None else None,
                     bbox=chunk.bbox,
+                    file_type=document.file_type,
+                    table_row=chunk.table_row,
+                    key_value=chunk.key_value,
+                    paragraph_number=chunk.paragraph_number,
                 )
-                session.merge(self._from_evidence(evidence))
+                session.add(self._from_evidence(evidence))
                 self.evidence[evidence_id] = evidence
             session.commit()
         for evidence_id in [
@@ -224,7 +236,7 @@ class SqlDocumentRepository:
 
     def search_evidence(self, query: str, limit: int) -> list[Evidence]:
         self._hydrate()
-        terms = {term for term in query.lower().split() if len(term) > 2}
+        terms = {term for term in re.findall(r"[a-z0-9][a-z0-9_.-]*", query.lower()) if len(term) > 2}
         if not terms:
             return []
         ranked = sorted(self.evidence.values(), key=lambda item: self._score(item, terms), reverse=True)
@@ -311,6 +323,10 @@ class SqlDocumentRepository:
                 "ocr_confidence": row.ocr_confidence,
                 "ocr_engine": row.ocr_engine,
                 "bbox": tuple(row.bbox) if row.bbox else None,
+                "file_type": row.file_type,
+                "table_row": row.table_row,
+                "key_value": row.key_value,
+                "paragraph_number": row.paragraph_number,
             }
         )
 

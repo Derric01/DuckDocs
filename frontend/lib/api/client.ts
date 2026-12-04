@@ -79,9 +79,10 @@ interface ApiGroundedResponse {
   outcome: 'grounded' | 'insufficient_evidence';
   answer: string | null;
   grounded: boolean;
-  citations: Array<{ id: string; ordinal: number; evidence_unit_id: string; snippet: string }>;
+  citations: Array<{ id: string; ordinal: number; evidence_unit_id: string; snippet: string; page?: number | null }>;
   provider: { name: string; model: string };
   refusal_reason?: string | null;
+  refusal_detail?: string | null;
 }
 
 export interface GroundedAnswer {
@@ -91,6 +92,7 @@ export interface GroundedAnswer {
   citations: EvidenceRecord[];
   providerLabel: string;
   refusalReason?: string | null;
+  refusalDetail?: string | null;
 }
 
 export interface AskStreamHandlers {
@@ -269,13 +271,23 @@ async function hydrateAnswer(response: ApiGroundedResponse): Promise<GroundedAns
   const citations = await Promise.all(
     response.citations.map(async (citation) => {
       try {
-        return await duckDocsApi.getEvidence(citation.evidence_unit_id);
+        const evidence = await duckDocsApi.getEvidence(citation.evidence_unit_id);
+        return {
+          ...evidence,
+          // The API citation carries the selected source passage. Keep the
+          // fetched record's identity and page metadata without replacing the
+          // precise quote with its full retrieval chunk.
+          snippet: citation.snippet,
+          // OCR boxes describe the whole indexed unit, not this shorter quote.
+          bbox: citation.snippet === evidence.snippet ? evidence.bbox : null,
+        };
       } catch {
         return {
           id: citation.evidence_unit_id,
           documentName: 'Retrieved evidence',
           section: `Citation ${citation.ordinal}`,
-          page: 1,
+          // Zero is an unknown location in legacy responses, never page one.
+          page: citation.page ?? 0,
           lines: '1-1',
           relevance: 'Medium' as const,
           snippet: citation.snippet,
@@ -290,6 +302,7 @@ async function hydrateAnswer(response: ApiGroundedResponse): Promise<GroundedAns
     citations,
     providerLabel: `${response.provider.name} ${response.provider.model}`.trim(),
     refusalReason: response.refusal_reason,
+    ...(response.refusal_detail ? { refusalDetail: response.refusal_detail } : {}),
   };
 }
 
@@ -410,6 +423,7 @@ export const duckDocsApi = {
     const response = await request<ApiProviderConfig[]>('/settings/providers');
     return response.map(mapProviderConfig);
   },
+  getSettings: async () => request<{ local_only: boolean }>('/settings'),
   createProviderConfig: async (payload: {
     role: 'chat' | 'embedding';
     providerType: string;

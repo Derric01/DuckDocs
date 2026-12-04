@@ -5,7 +5,7 @@ the evidence invariants in docs/03_FUNCTIONAL_REQUIREMENTS.md §7.2.
 """
 
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,6 +18,34 @@ DocumentState = Literal["ready", "processing", "review", "failed"]
 JobState = Literal["queued", "processing", "ready", "failed", "cancelled"]
 FidelityTier = Literal["full_layout", "structural", "ocr_dependent", "best_effort"]
 Relevance = Literal["High", "Medium", "Low"]
+
+
+class TableRow(BaseModel):
+    """Ordered cells retain blank/duplicate headers and physical row coordinates."""
+    model_config = ConfigDict(extra="forbid")
+    headers: list[str]
+    cells: list[str]
+    sheet_name: str | None = None
+    row_number: int = Field(ge=1)
+    data_row_count: int = Field(ge=0)
+    is_header: bool = False
+
+    def quote(self) -> str:
+        prefix = f"Sheet: {self.sheet_name}\n" if self.sheet_name else ""
+        values = " | ".join(f"{header}: {cell}" for header, cell in zip(self.headers, self.cells))
+        return f"{prefix}Row {self.row_number}: {values}"
+
+
+class KeyValue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    keys: list[str]
+    value: str
+    value_type: str
+    unit_count: int = Field(default=0, ge=0)
+
+    def quote(self) -> str:
+        return f"{self.path}: {self.value}"
 
 
 class Evidence(BaseModel):
@@ -39,6 +67,10 @@ class Evidence(BaseModel):
     ocr_engine: str | None = None
     # Normalized page-relative box (x, y, width, height), top-left origin.
     bbox: tuple[float, float, float, float] | None = None
+    file_type: str | None = None
+    table_row: TableRow | None = None
+    key_value: KeyValue | None = None
+    paragraph_number: int | None = Field(default=None, ge=1)
 
 
 class Document(BaseModel):
@@ -128,6 +160,11 @@ class Citation(BaseModel):
     ordinal: int
     evidence_unit_id: str
     snippet: str
+    page: int | None = Field(default=None, ge=1)
+    sheet_name: str | None = None
+    row_number: int | None = None
+    column: str | None = None
+    key_path: str | None = None
 
 
 class GroundedResponse(BaseModel):
@@ -142,7 +179,8 @@ class GroundedResponse(BaseModel):
     provider: dict[str, str]
     created_at: datetime
     refusal_reason: str | None = None
-    diagnostic: dict[str, float] | None = None
+    refusal_detail: str | None = None
+    diagnostic: dict[str, Any] | None = None
 
 
 class Provider(BaseModel):
@@ -187,4 +225,3 @@ class SettingsResponse(BaseModel):
     density: Literal["dense", "comfortable"] = "dense"
     local_only: bool = True
     providers: list[Provider]
-

@@ -22,12 +22,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from time import perf_counter
 
 from app.core.config import Settings
 from app.domain.models import IngestJob
 from app.repositories import AnyRepository
 from app.services.chunking import AnchorQuality, chunk_document
-from app.services.parsing import ParsedDocument, parse_upload
+from app.services.parsing import ParsedDocument, parse_upload, detect_file_type, detected_mime, FileDetectionError
 from app.services.rag import RagService
 from app.services.summarize import (
     DocumentSummary,
@@ -110,7 +111,9 @@ async def build_document_summary(
     document = repo.get_document(document_id)
     prompt = build_summary_prompt(document.name if document else "Untitled", parsed)
     try:
+        started = perf_counter()
         raw = await asyncio.to_thread(chat.generate, prompt, stream=False)
+        logger.debug("summary_model_call duration_ms=%.1f", (perf_counter() - started) * 1000)
     except Exception:
         logger.info("Model summary failed for %s; keeping the extractive summary", document_id)
         return baseline
@@ -142,6 +145,10 @@ async def process_ingest(
     """
     try:
         await _run_pipeline(repo, rag, runtime, document_id, job_id, payload, suffix)
+    except FileDetectionError as exc:
+        repo.update_job(job_id, status="failed", stage="failed", progress_pct=100,
+                        error={"stage": "parsing", "reason_code": "unsupported_file_content", "human_message": str(exc)})
+        repo.update_document(document_id, status="failed")
     except Exception:
         # An unexpected failure must still leave honest state behind rather
         # than a job frozen at whatever stage it reached.
@@ -170,6 +177,8 @@ async def _run_pipeline(
     suffix: str,
 ) -> None:
     repo.update_job(job_id, status="processing", stage="parsing", progress_pct=5)
+    suffix = detect_file_type(payload, suffix)
+    repo.update_document(document_id, file_type=suffix, mime_type=detected_mime(suffix))
 
     last_reported = 0
 
@@ -184,6 +193,12 @@ async def _run_pipeline(
     parsed = await asyncio.to_thread(parse_upload, payload, suffix, runtime, on_page)
 
     if parsed is None or not parsed.pages:
+        logger.warning(
+            "Document extraction produced no usable pages (document=%s suffix=%s bytes=%d)",
+            document_id,
+            suffix,
+            len(payload),
+        )
         repo.update_job(
             job_id,
             status="failed",
@@ -192,7 +207,9 @@ async def _run_pipeline(
             error={
                 "stage": "parsing",
                 "reason_code": "no_extractable_content",
-                "human_message": "DuckDocs could not find readable text in this file (via native parsing or OCR).",
+                "human_message": ("The structured file has invalid syntax, duplicate keys or unsupported nesting. Export a valid file and retry."
+                                  if suffix in {"json", "yaml", "yml", "xml"} else
+                                  "DuckDocs could not find readable text in this file (via native parsing or OCR)."),
             },
         )
         repo.update_document(document_id, status="review")
@@ -201,21 +218,82 @@ async def _run_pipeline(
     repo.update_job(job_id, status="processing", stage="chunking", progress_pct=62)
     anchor_quality = anchor_quality_for(suffix, parsed)
     chunks = await asyncio.to_thread(chunk_document, parsed, runtime, anchor_quality)
+    logger.info(
+        "Document parsed and chunked (document=%s suffix=%s pages=%d chunks=%d fidelity=%s)",
+        document_id,
+        suffix,
+        parsed.page_count,
+        len(chunks),
+        parsed.fidelity_tier,
+    )
+    if not chunks:
+        logger.warning("Document extraction yielded no indexable chunks (document=%s suffix=%s)", document_id, suffix)
+        repo.update_job(
+            job_id,
+            status="failed",
+            stage="failed",
+            progress_pct=100,
+            error={
+                "stage": "chunking",
+                "reason_code": "no_indexable_content",
+                "human_message": "DuckDocs extracted text but could not create searchable passages from it.",
+            },
+        )
+        repo.update_document(document_id, status="review")
+        return
 
     repo.update_job(job_id, status="processing", stage="summarizing", progress_pct=72)
     summary = await build_document_summary(parsed, document_id, repo, rag, runtime)
 
     repo.update_job(job_id, status="processing", stage="embedding", progress_pct=82)
     indexed_count = repo.index_document_chunks(document_id, chunks, parsed.ocr_engine)
+    persisted_count = sum(1 for evidence in repo.evidence.values() if evidence.document_id == document_id)
+    if indexed_count != persisted_count:
+        logger.error(
+            "Evidence index count mismatch (document=%s reported=%d persisted=%d)",
+            document_id,
+            indexed_count,
+            persisted_count,
+        )
+        repo.update_job(
+            job_id,
+            status="failed",
+            stage="failed",
+            progress_pct=100,
+            error={
+                "stage": "indexing",
+                "reason_code": "evidence_index_incomplete",
+                "human_message": (
+                    "DuckDocs could not verify searchable passages for this file. "
+                    "The document needs review before it can be used."
+                ),
+            },
+        )
+        repo.update_document(document_id, status="review")
+        return
 
     if indexed_count:
         repo.update_job(job_id, status="processing", stage="indexing", progress_pct=92)
-        await asyncio.to_thread(rag.index_document, document_id)
+        vector_count = await asyncio.to_thread(rag.index_document, document_id)
+        logger.info(
+            "Document evidence indexed (document=%s evidence_units=%d vectors=%d)",
+            document_id,
+            indexed_count,
+            vector_count,
+        )
+        if vector_count != indexed_count:
+            logger.warning(
+                "Vector index is incomplete; keyword retrieval remains available (document=%s evidence_units=%d vectors=%d)",
+                document_id,
+                indexed_count,
+                vector_count,
+            )
 
-    # Keep the larger of the probed and parsed counts: a parser may skip pages
-    # it found nothing on, but those pages exist and are still previewable.
+    # DOCX preserves blank pages itself, and re-ingestion must replace stale
+    # legacy counts. Other parsers may skip empty but previewable pages.
     existing = repo.get_document(document_id)
-    page_count = max(parsed.page_count, existing.pages if existing else 1)
+    page_count = (parsed.page_count if suffix == "docx"
+                  else max(parsed.page_count, existing.pages if existing else 1))
 
     repo.update_document(
         document_id,
